@@ -8,10 +8,18 @@ def findIP ():
 	return ip
 
 MEU_IP = findIP()
-HOST = "192.168.56.161" 
+HOST = "192.168.56.161"
+BROADCAST = MEU_IP.rsplit(".",1)[0] + ".255"
+SOL_SOCKET, SO_BROADCAST = socket.SOL_SOCKET, socket.SO_BROADCAST
 
 socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 socket.bind( (MEU_IP,12000) )
+socket.setsockopt(SOL_SOCKET, SO_BROADCAST, 1)
+
+#lista de hosts: {ip: [apelido, ultimo_visto]}
+hosts = {}
+semaforoHosts = threading.BoundedSemaphore(1)
+apelido = ""
 
 semaforo = threading.BoundedSemaphore(1)
 semaforoAtualizacao = threading.BoundedSemaphore(1)
@@ -24,6 +32,15 @@ diferencaBerkley = 0
 def relogio ():
 	global ajuste
 	return time.time() + ajuste
+
+def adicionarHost (ip, nome):
+	semaforoHosts.acquire()
+	hosts[ip] = [nome, time.time()]
+	semaforoHosts.release()
+
+def anunciarEntrada ():
+	global socket, apelido, BROADCAST
+	socket.sendto(f'{apelido}#ENTRAR#{relogio()}'.encode(), (BROADCAST,12000))
 
 def cordenadorBerkley ():
 	global socket, HOST
@@ -56,7 +73,12 @@ def imprimir ():
 def receber ():
 	global listaMensagens, socket, atualizacao, ajuste, diferencaBerkley, HOST
 	while True:
-		mensagem, endereco = socket.recvfrom(2048)
+		try:
+			mensagem, endereco = socket.recvfrom(2048)
+		except ConnectionResetError:	#host que saiu (Windows)
+			continue
+		if endereco[0] == MEU_IP:	#ignora o proprio broadcast
+			continue
 		mensagem, comando , relogioRecebido = mensagem.decode().rsplit("#",2)
 		
 		#necessario ajuste de lamport
@@ -68,9 +90,14 @@ def receber ():
 			socket.sendto(f'{diferenca}#DIFERENCA#{relogio()}'.encode(), (HOST,12000))
 		elif comando == "DIFERENCA":
 			diferencaBerkley = float(mensagem)
+		elif comando == "ENTRAR":
+			adicionarHost(endereco[0], mensagem)
+			socket.sendto(f'{apelido}#APELIDO#{relogio()}'.encode(), endereco)
+		elif comando == "APELIDO":
+			adicionarHost(endereco[0], mensagem)
 		elif comando == "CHAT":
 			semaforo.acquire()
-			listaMensagens.append( ("Fulano",mensagem) )
+			listaMensagens.append( (hosts.get(endereco[0], ["Fulano"])[0],mensagem) )
 			semaforo.release()
 			
 			semaforoAtualizacao.acquire()
@@ -86,14 +113,20 @@ def enviar ():
 		listaMensagens.append( ("Eu",mensagem) )
 		semaforo.release()
 
-		socket.sendto(f'{mensagem}#CHAT#{relogio()}'.encode(), (HOST,12000))
-		
+		semaforoHosts.acquire()
+		destinos = list(hosts)
+		semaforoHosts.release()
+		for ip in destinos:
+			socket.sendto(f'{mensagem}#CHAT#{relogio()}'.encode(), (ip,12000))
+
 		semaforoAtualizacao.acquire()
 		atualizacao = True
 		semaforoAtualizacao.release()
 
 def isAlive ():
 	return x
+
+apelido = input("Apelido: ").replace("#","").strip() or "Anonimo"
 
 t1 = threading.Thread(target=imprimir)
 t2 = threading.Thread(target=receber)
@@ -103,3 +136,4 @@ t1.start()
 t2.start()
 t3.start()
 t4.start()
+anunciarEntrada()
